@@ -1,18 +1,35 @@
 package leak
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/dominionthedev/leak/ansi"
 	"github.com/dominionthedev/leak/event"
 	"github.com/dominionthedev/leak/parser"
 	"github.com/dominionthedev/leak/termios"
 )
+
+const (
+	// escapeTimeout is how long an ambiguous ESC prefix may wait for the
+	// rest of a sequence before it is taken to be a keypress. See
+	// parser.Parser.Pending.
+	escapeTimeout = 50 * time.Millisecond
+
+	// queryTimeout is how long a query waits for the terminal's reply.
+	queryTimeout = time.Second
+)
+
+// ErrQueryTimeout is returned by the Query methods when the terminal
+// doesn't reply, which is how a terminal that doesn't support a query
+// behaves.
+var ErrQueryTimeout = errors.New("leak: terminal did not reply to query")
 
 // Terminal is the main handle for interacting with and controlling
 // the terminal emulator the process is attached to.
@@ -22,7 +39,9 @@ type Terminal struct {
 	orig      *termios.State
 	parser    *parser.Parser
 	mu        sync.Mutex
-	raw       bool
+	raw       bool // in raw or cbreak mode
+	cbreak    bool // which of the two
+	closed    bool
 	altScreen bool
 	mouse     bool
 	paste     bool
@@ -41,6 +60,10 @@ type Terminal struct {
 	readCh    chan []byte
 	readErrMu sync.Mutex
 	readErr   error
+	wake      *os.File // closed by Close to stop readLoop
+
+	lastFeed time.Time     // when the parser last got input
+	queued   []event.Event // read during a query, not yet returned
 }
 
 // Open opens the controlling terminal (/dev/tty) and prepares it for
@@ -56,6 +79,15 @@ func Open() (*Terminal, error) {
 		}
 	}
 
+	return newTerminal(f)
+}
+
+// newTerminal wraps an already-open terminal and starts reading from it.
+func newTerminal(f *os.File) (*Terminal, error) {
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("leak: %w", err)
+	}
 	t := &Terminal{
 		f:         f,
 		fd:        int(f.Fd()),
@@ -63,20 +95,41 @@ func Open() (*Terminal, error) {
 		resizeCh:  make(chan event.ResizeEvent, 4),
 		stopWinch: make(chan struct{}),
 		readCh:    make(chan []byte, 4),
+		wake:      wakeW,
 	}
-	go t.readLoop()
+	go t.readLoop(wakeR)
 	return t, nil
 }
 
-// Close restores the original terminal state, stops resize watching,
-// and closes the file if we opened /dev/tty ourselves.
+// Close restores the original terminal state, stops reading input and
+// watching for resizes, and closes the file if we opened /dev/tty
+// ourselves. A blocked ReadEvent returns an error. Closing again is a
+// no-op.
 // TODO: update Terminal to have a State type of map for all actions that has been performed
 // and modes that has been enabled(or something like that) so Close() can know what to do
 func (t *Terminal) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if t.closed {
+		return nil
+	}
+	t.closed = true
 	t.stopWinchLocked()
+	t.wake.Close()
+
+	// best-effort leave modes we may have enabled, before the terminal
+	// goes back to echoing the reports they produce
+	t.writeLocked(ansi.MouseTracking(false))
+	t.writeLocked(ansi.BracketedPaste(false))
+	t.writeLocked(ansi.FocusReporting(false))
+	if t.altScreen {
+		// Only if entered: leaving it also restores the saved cursor
+		// position, which moves the cursor even from the normal screen.
+		t.writeLocked(ansi.AltScreen(false))
+	}
+	t.writeLocked(ansi.CursorShow())
+	t.writeLocked(ansi.Reset())
 
 	var first error
 	if t.orig != nil {
@@ -86,14 +139,6 @@ func (t *Terminal) Close() error {
 		t.orig = nil
 		t.raw = false
 	}
-
-	// best-effort leave modes we may have enabled
-	t.writeLocked(ansi.MouseTracking(false))
-	t.writeLocked(ansi.BracketedPaste(false))
-	t.writeLocked(ansi.FocusReporting(false))
-	t.writeLocked(ansi.AltScreen(false))
-	t.writeLocked(ansi.CursorShow())
-	t.writeLocked(ansi.Reset())
 
 	if t.f != os.Stdin && t.f != os.Stdout {
 		if err := t.f.Close(); err != nil && first == nil {
@@ -112,15 +157,14 @@ func (t *Terminal) Fd() int { return t.fd }
 func (t *Terminal) MakeRaw() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.raw {
+	if t.raw && !t.cbreak {
 		return nil
 	}
 	st, err := termios.MakeRaw(t.fd)
 	if err != nil {
 		return err
 	}
-	t.orig = st
-	t.raw = true
+	t.enteredModeLocked(st, false)
 	t.startWinchLocked()
 	return nil
 }
@@ -129,17 +173,27 @@ func (t *Terminal) MakeRaw() error {
 func (t *Terminal) MakeCbreak() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.raw {
+	if t.raw && t.cbreak {
 		return nil
 	}
 	st, err := termios.MakeCbreak(t.fd)
 	if err != nil {
 		return err
 	}
-	t.orig = st
-	t.raw = true
+	t.enteredModeLocked(st, true)
 	t.startWinchLocked()
 	return nil
+}
+
+// enteredModeLocked records a switch to raw or cbreak mode. prev is only
+// kept when coming from the original mode, so that switching between the
+// two doesn't lose what Restore has to go back to.
+func (t *Terminal) enteredModeLocked(prev *termios.State, cbreak bool) {
+	if t.orig == nil {
+		t.orig = prev
+	}
+	t.raw = true
+	t.cbreak = cbreak
 }
 
 // Restore puts the terminal back to the state it had when Open was called.
@@ -192,12 +246,24 @@ func (t *Terminal) winchLoop() {
 			if err != nil {
 				continue
 			}
-			ev := event.ResizeEvent{Cols: cols, Rows: rows}
-			// non-blocking send; drop if full so we never stall the signal handler path
-			select {
-			case t.resizeCh <- ev:
-			default:
-			}
+			t.pushResize(event.ResizeEvent{Cols: cols, Rows: rows})
+		}
+	}
+}
+
+// pushResize queues ev without ever blocking the signal handler path. If
+// the queue is full the oldest entry goes, not ev: the size that matters
+// is the latest one.
+func (t *Terminal) pushResize(ev event.ResizeEvent) {
+	for {
+		select {
+		case t.resizeCh <- ev:
+			return
+		default:
+		}
+		select {
+		case <-t.resizeCh:
+		default:
 		}
 	}
 }
@@ -283,23 +349,49 @@ func (t *Terminal) ShowCursor() error {
 // until the next keypress unblocked the read. Running the blocking read
 // in its own goroutine and feeding chunks through readCh lets
 // ReadEvent/TryReadEvent select across resize and input instead.
-func (t *Terminal) readLoop() {
+//
+// Close stops it through wake. Closing f isn't enough: a Read already
+// blocked on a tty stays blocked, and would go on to swallow the next
+// thing typed after the Terminal is gone.
+func (t *Terminal) readLoop(wake *os.File) {
+	defer wake.Close()
 	buf := make([]byte, 256)
 	for {
+		woken, err := termios.WaitReadable(t.fd, int(wake.Fd()))
+		if woken {
+			t.stopReading(os.ErrClosed)
+			return
+		}
+		if err != nil && err != termios.ErrFdTooLarge {
+			t.stopReading(err)
+			return
+		}
+		// With ErrFdTooLarge there is no way to wait for both, so just
+		// block in Read.
 		n, err := t.f.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
-			t.readCh <- chunk
+			select {
+			case t.readCh <- chunk:
+			case <-t.stopWinch:
+				t.stopReading(os.ErrClosed)
+				return
+			}
 		}
 		if err != nil {
-			t.readErrMu.Lock()
-			t.readErr = err
-			t.readErrMu.Unlock()
-			close(t.readCh)
+			t.stopReading(err)
 			return
 		}
 	}
+}
+
+// stopReading records why input ended and wakes anyone waiting for it.
+func (t *Terminal) stopReading(err error) {
+	t.readErrMu.Lock()
+	t.readErr = err
+	t.readErrMu.Unlock()
+	close(t.readCh)
 }
 
 func (t *Terminal) readErrLocked() error {
@@ -315,26 +407,84 @@ func (t *Terminal) readErrLocked() error {
 // It also surfaces ResizeEvent when the terminal is resized (SIGWINCH),
 // even if nothing has been typed since the resize happened.
 func (t *Terminal) ReadEvent() (event.Event, error) {
+	if ev := t.dequeue(); ev != nil {
+		return ev, nil
+	}
+	return t.nextEvent(nil)
+}
+
+// dequeue returns the oldest event set aside by a query, or nil.
+func (t *Terminal) dequeue() event.Event {
+	if len(t.queued) == 0 {
+		return nil
+	}
+	ev := t.queued[0]
+	t.queued = t.queued[1:]
+	return ev
+}
+
+func (t *Terminal) feed(data []byte) {
+	t.parser.Feed(data)
+	t.lastFeed = time.Now()
+}
+
+// nextEvent blocks for the next event from the terminal, or until
+// deadline fires, which returns ErrQueryTimeout. A nil deadline never does.
+func (t *Terminal) nextEvent(deadline <-chan time.Time) (event.Event, error) {
 	for {
 		if ev := t.parser.Next(); ev != nil {
 			return ev, nil
 		}
+
+		var escape <-chan time.Time
+		if t.parser.Pending() {
+			timer := time.NewTimer(time.Until(t.lastFeed.Add(escapeTimeout)))
+			defer timer.Stop()
+			escape = timer.C
+		}
+
 		select {
 		case ev := <-t.resizeCh:
 			return ev, nil
 		case data, ok := <-t.readCh:
 			if !ok {
-				return nil, t.readErrLocked()
+				return t.endOfInput()
 			}
-			t.parser.Feed(data)
+			t.feed(data)
+		case <-escape:
+			// select picks at random when input is ready too, and
+			// input that has arrived may complete the sequence.
+			select {
+			case data, ok := <-t.readCh:
+				if !ok {
+					return t.endOfInput()
+				}
+				t.feed(data)
+			default:
+				return t.parser.Flush(), nil
+			}
+		case <-deadline:
+			return nil, ErrQueryTimeout
 		}
 	}
+}
+
+// endOfInput is what reading returns once the input is closed: a key left
+// Pending, if there is one, since nothing can follow it, then the error.
+func (t *Terminal) endOfInput() (event.Event, error) {
+	if ev := t.parser.Flush(); ev != nil {
+		return ev, nil
+	}
+	return nil, t.readErrLocked()
 }
 
 // TryReadEvent returns an event if one is already available,
 // otherwise (nil, false, nil). Also checks pending resizes, and drains
 // any input the background reader has already picked up without blocking.
 func (t *Terminal) TryReadEvent() (event.Event, bool, error) {
+	if ev := t.dequeue(); ev != nil {
+		return ev, true, nil
+	}
 	if ev := t.parser.Next(); ev != nil {
 		return ev, true, nil
 	}
@@ -343,62 +493,79 @@ func (t *Terminal) TryReadEvent() (event.Event, bool, error) {
 		return ev, true, nil
 	case data, ok := <-t.readCh:
 		if !ok {
-			return nil, false, t.readErrLocked()
+			ev, err := t.endOfInput()
+			return ev, ev != nil, err
 		}
-		t.parser.Feed(data)
+		t.feed(data)
 		if ev := t.parser.Next(); ev != nil {
 			return ev, true, nil
 		}
 		return nil, false, nil
 	default:
+		if t.parser.Pending() && time.Since(t.lastFeed) >= escapeTimeout {
+			return t.parser.Flush(), true, nil
+		}
 		return nil, false, nil
 	}
 }
 
-// QueryCursor asks the terminal for the current cursor position
-// and waits for the reply.
-func (t *Terminal) QueryCursor() (row, col int, err error) {
-	if _, err = t.WriteString(ansi.QueryCursorPosition()); err != nil {
-		return 0, 0, err
+// query sends q and waits for the event that match accepts. Anything else
+// that arrives meanwhile (typing, a resize) is set aside for ReadEvent to
+// return afterwards.
+func (t *Terminal) query(q string, match func(event.Event) bool) (event.Event, error) {
+	if _, err := t.WriteString(q); err != nil {
+		return nil, err
 	}
+	timer := time.NewTimer(queryTimeout)
+	defer timer.Stop()
 	for {
-		ev, err := t.ReadEvent()
+		ev, err := t.nextEvent(timer.C)
 		if err != nil {
-			return 0, 0, err
+			return nil, err
 		}
-		if cp, ok := ev.(event.CursorPositionEvent); ok {
-			return cp.Row, cp.Col, nil
+		if match(ev) {
+			return ev, nil
 		}
-		// other events (including resize) are discarded while waiting
+		t.queued = append(t.queued, ev)
 	}
 }
 
+// QueryCursor asks the terminal for the current cursor position
+// and waits for the reply, or returns ErrQueryTimeout.
+func (t *Terminal) QueryCursor() (row, col int, err error) {
+	ev, err := t.query(ansi.QueryCursorPosition(), func(ev event.Event) bool {
+		_, ok := ev.(event.CursorPositionEvent)
+		return ok
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	cp := ev.(event.CursorPositionEvent)
+	return cp.Row, cp.Col, nil
+}
+
 // QueryForegroundColor asks the terminal for its foreground color and
-// waits for the reply.
+// waits for the reply, or returns ErrQueryTimeout.
 func (t *Terminal) QueryForegroundColor() (r, g, b uint16, err error) {
 	return t.queryColor(ansi.QueryFgColor(), 10)
 }
 
 // QueryBackgroundColor asks the terminal for its background color and
-// waits for the reply.
+// waits for the reply, or returns ErrQueryTimeout.
 func (t *Terminal) QueryBackgroundColor() (r, g, b uint16, err error) {
 	return t.queryColor(ansi.QueryBgColor(), 11)
 }
 
 func (t *Terminal) queryColor(query string, which int) (r, g, b uint16, err error) {
-	if _, err = t.WriteString(query); err != nil {
+	ev, err := t.query(query, func(ev event.Event) bool {
+		ce, ok := ev.(event.ColorEvent)
+		return ok && ce.Which == which
+	})
+	if err != nil {
 		return 0, 0, 0, err
 	}
-	for {
-		ev, err := t.ReadEvent()
-		if err != nil {
-			return 0, 0, 0, err
-		}
-		if ce, ok := ev.(event.ColorEvent); ok && ce.Which == which {
-			return ce.R, ce.G, ce.B, nil
-		}
-		// other events (including resize) are discarded while waiting
-	}
+	ce := ev.(event.ColorEvent)
+	return ce.R, ce.G, ce.B, nil
 }
 
 // --- 4. mode management ---

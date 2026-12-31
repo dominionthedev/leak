@@ -7,6 +7,34 @@ first tagged release ships.
 
 ## [Unreleased]
 
+### Added
+- `ErrQueryTimeout`: the `Query*` methods give up after a second instead
+  of blocking forever on a terminal that never replies.
+- `Parser.Pending` and `Parser.Flush`, for telling a lone Escape press from
+  the start of a sequence. `Terminal` uses them; a host driving `Parser`
+  directly has to.
+- `ButtonWheelLeft`, `ButtonWheelRight`, `ButtonBack`, `ButtonForward`.
+
+### Fixed
+- Pressing Escape produced no event until the next key, which then arrived
+  as Alt+key. Alt+`[`, Alt+`O` and Alt+`]` got stuck the same way, and
+  Alt+`]` swallowed everything typed after it.
+- F1-F4 and Shift-Tab were dropped.
+- Alt+Backspace, Alt+Enter and similar came out as raw control runes, and
+  Escape followed by an arrow key as garbage text.
+- Horizontal scrolling was reported as `ButtonWheelDown`, the back and
+  forward buttons as left and middle clicks, and motion with no button
+  held as `MouseDrag`.
+- `Close` left the background reader blocked on the terminal, where it
+  swallowed the next input typed after it.
+- `Close` left the alternate screen even if it was never entered, which
+  moves the cursor. It is also now safe to call twice.
+- `Query*` methods discarded typing and resizes that arrived while waiting;
+  `ReadEvent` now returns them afterwards.
+- A burst of resizes dropped the latest size and kept stale ones.
+- `MakeRaw` after `MakeCbreak`, or the reverse, silently did nothing.
+- OSC arguments are also stripped of C1 control characters.
+
 ## [0.1.0] - 2026-09-04
 
 ### Added

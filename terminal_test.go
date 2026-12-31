@@ -2,6 +2,7 @@ package leak
 
 import (
 	"errors"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -14,16 +15,13 @@ import (
 // newTestTerminal builds a Terminal around an already-open file without
 // going through Open(), so tests can use an os.Pipe() instead of needing a
 // real controlling tty.
-func newTestTerminal(f *os.File) *Terminal {
-	t := &Terminal{
-		f:         f,
-		fd:        int(f.Fd()),
-		parser:    parser.New(),
-		resizeCh:  make(chan event.ResizeEvent, 4),
-		stopWinch: make(chan struct{}),
-		readCh:    make(chan []byte, 4),
+func newTestTerminal(tb testing.TB, f *os.File) *Terminal {
+	tb.Helper()
+	t, err := newTerminal(f)
+	if err != nil {
+		tb.Fatal(err)
 	}
-	go t.readLoop()
+	tb.Cleanup(func() { t.Close() })
 	return t
 }
 
@@ -45,7 +43,7 @@ func TestReadEventDeliversResizeWithoutInput(t *testing.T) {
 	}
 	defer w.Close()
 	defer r.Close()
-	term := newTestTerminal(r)
+	term := newTestTerminal(t, r)
 
 	resultCh := make(chan readResult, 1)
 	go func() {
@@ -80,7 +78,7 @@ func TestReadEventDeliversKeyInput(t *testing.T) {
 	}
 	defer w.Close()
 	defer r.Close()
-	term := newTestTerminal(r)
+	term := newTestTerminal(t, r)
 
 	go func() {
 		w.Write([]byte("a"))
@@ -96,14 +94,19 @@ func TestReadEventDeliversKeyInput(t *testing.T) {
 	}
 }
 
-func TestReadEventReturnsErrorAfterFileCloses(t *testing.T) {
+// TestReadEventReturnsErrorAfterClose covers a Close that arrives while the
+// reader is already blocked. The reader used to stay blocked, holding the
+// tty open and swallowing whatever was typed next. The sleep makes sure
+// the read is under way; without it this only failed now and then.
+func TestReadEventReturnsErrorAfterClose(t *testing.T) {
 	r, w, perr := os.Pipe()
 	if perr != nil {
 		t.Fatalf("os.Pipe: %v", perr)
 	}
 	defer w.Close()
-	term := newTestTerminal(r)
-	r.Close()
+	term := newTestTerminal(t, r)
+	time.Sleep(20 * time.Millisecond)
+	term.Close()
 
 	resultCh := make(chan readResult, 1)
 	go func() {
@@ -114,10 +117,10 @@ func TestReadEventReturnsErrorAfterFileCloses(t *testing.T) {
 	select {
 	case res := <-resultCh:
 		if res.err == nil {
-			t.Fatal("expected an error after the underlying file closed")
+			t.Fatal("expected an error after Close")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("ReadEvent never returned after the file closed")
+		t.Fatal("ReadEvent never returned after Close")
 	}
 }
 
@@ -203,7 +206,7 @@ func TestTryReadEventDrainsAsyncInput(t *testing.T) {
 	}
 	defer w.Close()
 	defer r.Close()
-	term := newTestTerminal(r)
+	term := newTestTerminal(t, r)
 
 	if ev, ok, err := term.TryReadEvent(); ev != nil || ok || err != nil {
 		t.Fatalf("expected no event yet, got ev=%#v ok=%v err=%v", ev, ok, err)
@@ -227,4 +230,36 @@ func TestTryReadEventDrainsAsyncInput(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("TryReadEvent never observed the written byte")
+}
+
+func TestReadEventReturnsErrorAtEndOfInput(t *testing.T) {
+	r, w, perr := os.Pipe()
+	if perr != nil {
+		t.Fatalf("os.Pipe: %v", perr)
+	}
+	term := newTestTerminal(t, r)
+	w.Write([]byte("\x1b"))
+	w.Close()
+
+	ev, err := term.ReadEvent()
+	if ke, ok := ev.(event.KeyEvent); err != nil || !ok || ke.Key != event.KeyEscape {
+		t.Fatalf("got %#v, %v; want the pending Escape", ev, err)
+	}
+	if ev, err := term.ReadEvent(); err != io.EOF {
+		t.Fatalf("got %#v, %v; want io.EOF", ev, err)
+	}
+}
+
+func TestLatestResizeSurvivesAFullQueue(t *testing.T) {
+	term := &Terminal{resizeCh: make(chan event.ResizeEvent, 4)}
+	for i := 1; i <= 10; i++ {
+		term.pushResize(event.ResizeEvent{Cols: i, Rows: i})
+	}
+	var last event.ResizeEvent
+	for len(term.resizeCh) > 0 {
+		last = <-term.resizeCh
+	}
+	if last.Cols != 10 {
+		t.Fatalf("last resize = %+v, want 10x10", last)
+	}
 }
