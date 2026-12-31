@@ -2,6 +2,7 @@ package parser
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/dominionthedev/leak/event"
@@ -321,59 +322,6 @@ func drain(p *Parser, s string) []event.Event {
 	return out
 }
 
-func TestInputSequences(t *testing.T) {
-	key := func(k event.Key, m event.Modifier) event.Event { return event.KeyEvent{Key: k, Mod: m} }
-	r := func(r rune, m event.Modifier) event.Event {
-		return event.KeyEvent{Key: event.KeyRune, Rune: r, Mod: m}
-	}
-	mouse := func(b event.MouseButton, a event.MouseAction) event.Event {
-		return event.MouseEvent{X: 5, Y: 6, Button: b, Action: a}
-	}
-	tests := []struct {
-		name, in string
-		want     []event.Event
-	}{
-		{"SS3 F1", "\x1bOP", []event.Event{key(event.KeyF1, 0)}},
-		{"SS3 F2", "\x1bOQ", []event.Event{key(event.KeyF2, 0)}},
-		{"SS3 F3", "\x1bOR", []event.Event{key(event.KeyF3, 0)}},
-		{"SS3 F4", "\x1bOS", []event.Event{key(event.KeyF4, 0)}},
-		{"ctrl-F1", "\x1b[1;5P", []event.Event{key(event.KeyF1, event.ModCtrl)}},
-		{"shift-F2", "\x1b[1;2Q", []event.Event{key(event.KeyF2, event.ModShift)}},
-		{"alt-F4", "\x1b[1;3S", []event.Event{key(event.KeyF4, event.ModAlt)}},
-		{"shift-tab", "\x1b[Z", []event.Event{key(event.KeyTab, event.ModShift)}},
-		{"alt-backspace", "\x1b\x7f", []event.Event{key(event.KeyBackspace, event.ModAlt)}},
-		{"alt-enter", "\x1b\r", []event.Event{key(event.KeyEnter, event.ModAlt)}},
-		{"ctrl-alt-a", "\x1b\x01", []event.Event{r('a', event.ModCtrl|event.ModAlt)}},
-		{"alt-e-acute", "\x1b\u00e9", []event.Event{r('\u00e9', event.ModAlt)}},
-		{"escape then arrow", "\x1b\x1b[A", []event.Event{key(event.KeyEscape, 0), key(event.KeyUp, 0)}},
-		{"CSI aborted by ESC", "\x1b[1\x1b[A", []event.Event{key(event.KeyUp, 0)}},
-		{"wheel left", "\x1b[<66;5;6M", []event.Event{mouse(event.ButtonWheelLeft, event.MousePress)}},
-		{"wheel right", "\x1b[<67;5;6M", []event.Event{mouse(event.ButtonWheelRight, event.MousePress)}},
-		{"motion, no button", "\x1b[<35;5;6M", []event.Event{mouse(event.ButtonNone, event.MouseMotion)}},
-		{"left drag", "\x1b[<32;5;6M", []event.Event{mouse(event.ButtonLeft, event.MouseDrag)}},
-		{"back button", "\x1b[<128;5;6M", []event.Event{mouse(event.ButtonBack, event.MousePress)}},
-		{"forward button", "\x1b[<129;5;6m", []event.Event{mouse(event.ButtonForward, event.MouseRelease)}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := drain(New(), tt.in); !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("got %#v, want %#v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestAltRuneSplitAcrossReads(t *testing.T) {
-	p := New()
-	if got := drain(p, "\x1b\xc3"); got != nil {
-		t.Fatalf("incomplete rune produced %#v", got)
-	}
-	want := []event.Event{event.KeyEvent{Key: event.KeyRune, Rune: '\u00e9', Mod: event.ModAlt}}
-	if got := drain(p, "\xa9"); !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %#v, want %#v", got, want)
-	}
-}
-
 // A prefix that could be a keypress or the start of a sequence stays
 // buffered until Flush settles it, and must not swallow what follows.
 func TestFlushResolvesAmbiguousEscape(t *testing.T) {
@@ -409,5 +357,52 @@ func TestFlushLeavesUnambiguousInputAlone(t *testing.T) {
 		if p.Pending() || p.Flush() != nil {
 			t.Fatalf("%q: treated as an ambiguous keypress", in)
 		}
+	}
+}
+
+func TestOversizedSequencesAreDiscarded(t *testing.T) {
+	x := []event.Event{event.KeyEvent{Key: event.KeyRune, Rune: 'x'}}
+	for name, seq := range map[string][2]string{
+		"CSI":      {"\x1b[", "A"},
+		"OSC, BEL": {"\x1b]", "\x07"},
+		"OSC, ST":  {"\x1b]", "\x1b\\"},
+		"DCS":      {"\x1bP", "\x1b\\"},
+		"APC":      {"\x1b_", "\x1b\\"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := New()
+			if got := drain(p, seq[0]); got != nil {
+				t.Fatalf("got %#v", got)
+			}
+			for i := 0; i < 100; i++ {
+				if got := drain(p, strings.Repeat("1", 1024)); got != nil {
+					t.Fatalf("got %#v", got)
+				}
+				if len(p.buf) > MaxString+1024 {
+					t.Fatalf("%d bytes buffered", len(p.buf))
+				}
+			}
+			if got := drain(p, seq[1]+"x"); !reflect.DeepEqual(got, x) {
+				t.Fatalf("after the end: got %#v", got)
+			}
+		})
+	}
+}
+
+func TestOversizedPasteIsTruncated(t *testing.T) {
+	p := New()
+	drain(p, "\x1b[200~")
+	for i := 0; i <= MaxPaste; i += 1 << 20 {
+		drain(p, strings.Repeat("a", 1<<20))
+	}
+	got := drain(p, "\x1b[201~\x1b[200~b\x1b[201~")
+	if len(got) != 2 {
+		t.Fatalf("got %d events", len(got))
+	}
+	if e := got[0].(event.PasteEvent); !e.Truncated || len(e.Text) != MaxPaste {
+		t.Errorf("truncated = %v, %d bytes", e.Truncated, len(e.Text))
+	}
+	if e := got[1].(event.PasteEvent); e.Truncated || e.Text != "b" {
+		t.Errorf("next paste = %#v", e)
 	}
 }

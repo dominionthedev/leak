@@ -3,6 +3,7 @@ package parser
 import (
 	"bytes"
 	"strconv"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/dominionthedev/leak/event"
@@ -14,7 +15,37 @@ type Parser struct {
 	buf   []byte
 	paste bool   // inside bracketed paste (after CSI 200 ~)
 	pbuf  []byte // accumulated paste text
+	pcut  bool   // paste went over MaxPaste
+	skip  skip   // discarding the rest of an oversized sequence
+
+	pixels atomic.Bool
 }
+
+// Limits on what a terminal can make the parser hold. Everything it sends
+// is untrusted, and without them one unterminated sequence would be
+// buffered, and rescanned on every Feed, forever.
+const (
+	MaxCSI    = 4 << 10  // parameters of one CSI sequence
+	MaxString = 64 << 10 // body of one OSC, DCS or APC string
+	MaxPaste  = 16 << 20 // text of one paste; the rest is cut off
+)
+
+// skip says what kind of oversized sequence is being discarded.
+type skip int
+
+const (
+	skipNone skip = iota
+	skipCSI
+	skipOSC
+	skipString
+)
+
+const (
+	bel = 0x07
+	can = 0x18 // CAN and SUB abort a sequence
+	sub = 0x1a
+	esc = 0x1b
+)
 
 func New() *Parser {
 	return &Parser{}
@@ -25,6 +56,11 @@ func New() *Parser {
 func (p *Parser) Feed(data []byte) {
 	p.buf = append(p.buf, data...)
 }
+
+// SetMousePixels says that the terminal is reporting mouse positions in
+// pixels (mode 1016), which the reports themselves don't show. It only
+// marks the events that follow. It is safe to call from any goroutine.
+func (p *Parser) SetMousePixels(on bool) { p.pixels.Store(on) }
 
 // Next returns the next complete event, or nil if more data is needed.
 func (p *Parser) Next() event.Event {
@@ -39,6 +75,14 @@ func (p *Parser) Next() event.Event {
 				return ev
 			}
 			if n == 0 {
+				return nil // need more data
+			}
+			continue
+		}
+
+		if p.skip != skipNone {
+			p.buf = p.buf[p.consumeSkip():]
+			if p.skip != skipNone {
 				return nil // need more data
 			}
 			continue
@@ -105,15 +149,15 @@ func parseKey(b []byte) (ev event.Event, n int) {
 
 // Pending reports whether the buffered input is a prefix that could be
 // either a keypress or the start of a longer sequence: a lone ESC is the
-// Escape key or the first byte of anything, and ESC followed by '[', 'O'
-// or ']' is Alt+that key or a CSI, SS3 or OSC introducer. The bytes alone
+// Escape key or the first byte of anything, and ESC followed by '[', 'O',
+// ']', 'P' or '_' is Alt+that key or an introducer. The bytes alone
 // can't settle it, only the passage of time can, so the caller decides
 // how long to wait for more input before calling Flush.
 func (p *Parser) Pending() bool {
 	if p.paste || len(p.buf) == 0 || len(p.buf) > 2 || p.buf[0] != 0x1b {
 		return false
 	}
-	return len(p.buf) == 1 || p.buf[1] == '[' || p.buf[1] == 'O' || p.buf[1] == ']'
+	return len(p.buf) == 1 || bytes.IndexByte([]byte("[O]P_"), p.buf[1]) >= 0
 }
 
 // Flush resolves a Pending prefix as the keypress it would be if nothing
@@ -127,7 +171,43 @@ func (p *Parser) Flush() event.Event {
 		ev = event.KeyEvent{Key: event.KeyRune, Rune: rune(p.buf[1]), Mod: event.ModAlt}
 	}
 	p.buf = p.buf[:0]
+	p.skip = skipNone
 	return ev
+}
+
+// consumeSkip returns how much of the buffer belongs to the sequence being
+// discarded, and clears p.skip once its end has been seen.
+func (p *Parser) consumeSkip() int {
+	for i, b := range p.buf {
+		switch {
+		case b == esc:
+			if p.skip != skipCSI {
+				if i+1 == len(p.buf) {
+					return i // may be the terminator
+				}
+				if p.buf[i+1] == '\\' {
+					i += 2
+				}
+			}
+			p.skip = skipNone
+			return i
+		case b == can, b == sub,
+			b == bel && p.skip == skipOSC,
+			b >= 0x40 && b <= 0x7e && p.skip == skipCSI:
+			p.skip = skipNone
+			return i + 1
+		}
+	}
+	return len(p.buf)
+}
+
+// addPaste appends to the paste text, up to MaxPaste.
+func (p *Parser) addPaste(b []byte) {
+	if room := MaxPaste - len(p.pbuf); len(b) > room {
+		b = b[:room]
+		p.pcut = true
+	}
+	p.pbuf = append(p.pbuf, b...)
 }
 
 // consumePaste scans for CSI 201 ~ while accumulating text.
@@ -144,22 +224,23 @@ func (p *Parser) consumePaste() (event.Event, int) {
 			// Copy everything before the partial ESC into paste buffer,
 			// leave the partial sequence in p.buf.
 			if i > 0 {
-				p.pbuf = append(p.pbuf, p.buf[:i]...)
+				p.addPaste(p.buf[:i])
 			}
 			return nil, i // consumed prefix; need more for the sequence
 		}
 		// ESC [ 2 0 1 ~
 		if rest[1] == '[' && rest[2] == '2' && rest[3] == '0' && rest[4] == '1' && rest[5] == '~' {
-			p.pbuf = append(p.pbuf, p.buf[:i]...)
-			text := string(p.pbuf)
-			p.pbuf = p.pbuf[:0]
+			p.addPaste(p.buf[:i])
+			ev := event.PasteEvent{Text: string(p.pbuf), Truncated: p.pcut}
+			p.pbuf = nil
+			p.pcut = false
 			p.paste = false
-			return event.PasteEvent{Text: text}, i + 6
+			return ev, i + 6
 		}
 	}
 
 	// No end marker in sight — consume all as paste text.
-	p.pbuf = append(p.pbuf, p.buf...)
+	p.addPaste(p.buf)
 	return nil, len(p.buf)
 }
 
@@ -199,7 +280,20 @@ func (p *Parser) parseESC() (event.Event, int) {
 		}
 		return nil, 3 // consume unknown
 	case ']': // OSC – ignore most replies
-		return p.parseOSC()
+		body, n := p.parseString(skipOSC)
+		return parseOSCReply(body), n
+	case 'P': // DCS
+		body, n := p.parseString(skipString)
+		if body == nil {
+			return nil, n
+		}
+		return event.DCSEvent{Data: string(body)}, n
+	case '_': // APC
+		body, n := p.parseString(skipString)
+		if body == nil {
+			return nil, n
+		}
+		return event.APCEvent{Data: string(body)}, n
 	case 0x1b:
 		// The second ESC may start a sequence of its own, so the first
 		// can only have been the Escape key.
@@ -225,6 +319,9 @@ func (p *Parser) parseCSI() (event.Event, int) {
 		if b == 0x1b {
 			return nil, i // aborted by the start of another sequence
 		}
+		if b == can || b == sub {
+			return nil, i + 1
+		}
 		if b >= 0x40 && b <= 0x7e { // final byte
 			seq := p.buf[2:i]
 			final := b
@@ -232,25 +329,25 @@ func (p *Parser) parseCSI() (event.Event, int) {
 
 			switch final {
 			case 'A':
-				return event.KeyEvent{Key: event.KeyUp, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyUp, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'B':
-				return event.KeyEvent{Key: event.KeyDown, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyDown, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'C':
-				return event.KeyEvent{Key: event.KeyRight, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyRight, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'D':
-				return event.KeyEvent{Key: event.KeyLeft, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyLeft, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'H':
-				return event.KeyEvent{Key: event.KeyHome, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyHome, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'F':
-				return event.KeyEvent{Key: event.KeyEnd, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyEnd, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'P':
-				return event.KeyEvent{Key: event.KeyF1, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyF1, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'Q':
-				return event.KeyEvent{Key: event.KeyF2, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyF2, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'S':
-				return event.KeyEvent{Key: event.KeyF4, Mod: parseMod(seq)}, n
+				return event.KeyEvent{Key: event.KeyF4, Mod: parseMod(seq), Action: parseAction(seq)}, n
 			case 'Z': // back-tab
-				return event.KeyEvent{Key: event.KeyTab, Mod: parseMod(seq) | event.ModShift}, n
+				return event.KeyEvent{Key: event.KeyTab, Mod: parseMod(seq) | event.ModShift, Action: parseAction(seq)}, n
 			case '~':
 				code := atoi(bytes.Split(seq, []byte{';'})[0])
 				switch code {
@@ -263,13 +360,17 @@ func (p *Parser) parseCSI() (event.Event, int) {
 				default:
 					return parseTildeKey(seq), n
 				}
+			case 'u':
+				return parseCodeKey(seq), n
+			case 'y':
+				return parseModeReport(seq), n
 			case 'R': // cursor position report (modified F3 is indistinguishable)
 				row, col := parseTwoNums(seq)
 				return event.CursorPositionEvent{Row: row, Col: col}, n
 			case 'c': // DA reply
 				return parseDA(seq), n
 			case 'M', 'm': // SGR mouse
-				return parseSGRMouse(seq, final == 'm'), n
+				return p.parseSGRMouse(seq, final == 'm'), n
 			case 'I': // focus gained
 				return event.FocusEvent{Gained: true}, n
 			case 'O': // focus lost
@@ -277,18 +378,38 @@ func (p *Parser) parseCSI() (event.Event, int) {
 			}
 			return nil, n // unknown CSI – consume
 		}
+		if i-2 >= MaxCSI {
+			p.skip = skipCSI
+			return nil, i
+		}
 		i++
 	}
 	return nil, 0 // incomplete
 }
 
-func (p *Parser) parseOSC() (event.Event, int) {
+// parseString reads the body of the string sequence at the start of the
+// buffer, up to its terminator: ST, or for an OSC also BEL. body is nil,
+// not just empty, if there is nothing to report: n is 0 if the sequence is
+// incomplete, and otherwise it was aborted or oversized.
+func (p *Parser) parseString(kind skip) (body []byte, n int) {
 	for i := 2; i < len(p.buf); i++ {
-		if p.buf[i] == 0x07 { // BEL
-			return parseOSCReply(p.buf[2:i]), i + 1
+		switch b := p.buf[i]; {
+		case b == bel && kind == skipOSC:
+			return p.buf[2:i], i + 1
+		case b == esc:
+			if i+1 == len(p.buf) {
+				return nil, 0
+			}
+			if p.buf[i+1] == '\\' {
+				return p.buf[2:i], i + 2
+			}
+			return nil, i // aborted by the start of another sequence
+		case b == can, b == sub:
+			return nil, i + 1
 		}
-		if p.buf[i] == 0x1b && i+1 < len(p.buf) && p.buf[i+1] == '\\' {
-			return parseOSCReply(p.buf[2:i]), i + 2
+		if i-2 >= MaxString {
+			p.skip = kind
+			return nil, i
 		}
 	}
 	return nil, 0
@@ -343,7 +464,11 @@ func parseMod(seq []byte) event.Modifier {
 	if len(parts) < 2 {
 		return event.ModNone
 	}
-	mod := atoi(parts[len(parts)-1])
+	return modFromParam(atoi(parts[1]))
+}
+
+// modFromParam decodes a modifier parameter, which is 1 plus a bit field.
+func modFromParam(mod int) event.Modifier {
 	var m event.Modifier
 	if mod >= 2 {
 		mod--
@@ -363,12 +488,115 @@ func parseMod(seq []byte) event.Modifier {
 	return m
 }
 
+// parseAction decodes the event type the kitty keyboard protocol adds to
+// the modifier parameter, as in "1;5:3".
+func parseAction(seq []byte) event.KeyAction {
+	parts := bytes.Split(seq, []byte{';'})
+	if len(parts) < 2 {
+		return event.KeyPress
+	}
+	_, kind, _ := bytes.Cut(parts[1], []byte{':'})
+	switch atoi(kind) {
+	case 2:
+		return event.KeyRepeat
+	case 3:
+		return event.KeyRelease
+	}
+	return event.KeyPress
+}
+
+// parseCodeKey parses the body of "CSI code:shifted:base ; mods:type u",
+// the kitty keyboard protocol's (and before it, fixterms') key report.
+func parseCodeKey(seq []byte) event.Event {
+	if len(seq) == 0 || seq[0] < '0' || seq[0] > '9' {
+		return nil // "CSI ? flags u" reports the protocol's state, not a key
+	}
+	mod := parseMod(seq)
+	field, _, _ := bytes.Cut(seq, []byte{';'})
+	codes := bytes.Split(field, []byte{':'})
+	code := atoi(codes[0])
+	if mod&event.ModShift != 0 && len(codes) > 1 && len(codes[1]) > 0 {
+		code = atoi(codes[1])
+	}
+	ev, ok := keyFromCode(code)
+	if !ok {
+		return nil
+	}
+	ev.Mod = mod
+	ev.Action = parseAction(seq)
+	return ev
+}
+
+// keypad lists the keys the kitty protocol numbers from 57399 on.
+var keypad = [...]event.KeyEvent{
+	{Key: event.KeyRune, Rune: '0'}, {Key: event.KeyRune, Rune: '1'},
+	{Key: event.KeyRune, Rune: '2'}, {Key: event.KeyRune, Rune: '3'},
+	{Key: event.KeyRune, Rune: '4'}, {Key: event.KeyRune, Rune: '5'},
+	{Key: event.KeyRune, Rune: '6'}, {Key: event.KeyRune, Rune: '7'},
+	{Key: event.KeyRune, Rune: '8'}, {Key: event.KeyRune, Rune: '9'},
+	{Key: event.KeyRune, Rune: '.'}, {Key: event.KeyRune, Rune: '/'},
+	{Key: event.KeyRune, Rune: '*'}, {Key: event.KeyRune, Rune: '-'},
+	{Key: event.KeyRune, Rune: '+'}, {Key: event.KeyEnter},
+	{Key: event.KeyRune, Rune: '='}, {Key: event.KeyRune, Rune: ','},
+	{Key: event.KeyLeft}, {Key: event.KeyRight}, {Key: event.KeyUp},
+	{Key: event.KeyDown}, {Key: event.KeyPageUp}, {Key: event.KeyPageDown},
+	{Key: event.KeyHome}, {Key: event.KeyEnd}, {Key: event.KeyInsert},
+	{Key: event.KeyDelete},
+}
+
+// keyFromCode maps a key code from an extended key report. ok is false for
+// keys leak has no name for, such as media keys and bare modifiers.
+func keyFromCode(code int) (ev event.KeyEvent, ok bool) {
+	switch {
+	case code == 9:
+		return event.KeyEvent{Key: event.KeyTab}, true
+	case code == 13:
+		return event.KeyEvent{Key: event.KeyEnter}, true
+	case code == 27:
+		return event.KeyEvent{Key: event.KeyEscape}, true
+	case code == 8, code == 127:
+		return event.KeyEvent{Key: event.KeyBackspace}, true
+	case code >= 57399 && code < 57399+len(keypad):
+		return keypad[code-57399], true
+	case code < 0x20, code >= 0xe000 && code <= 0xf8ff, !utf8.ValidRune(rune(code)):
+		return event.KeyEvent{}, false
+	}
+	return event.KeyEvent{Key: event.KeyRune, Rune: rune(code)}, true
+}
+
+// parseModeReport parses a DECRPM body: "?2026;2$", or without the '?' for
+// an ANSI mode.
+func parseModeReport(seq []byte) event.Event {
+	body, ok := bytes.CutSuffix(seq, []byte{'$'})
+	if !ok {
+		return nil
+	}
+	body, private := bytes.CutPrefix(body, []byte{'?'})
+	mode, state, ok := bytes.Cut(body, []byte{';'})
+	if !ok {
+		return nil
+	}
+	ev := event.ModeReportEvent{Mode: atoi(mode), Private: private, State: event.ModeState(atoi(state))}
+	if ev.State > event.ModePermanentlyReset {
+		return nil
+	}
+	return ev
+}
+
 func parseTildeKey(seq []byte) event.Event {
 	parts := bytes.Split(seq, []byte{';'})
 	code := atoi(parts[0])
 	mod := event.ModNone
 	if len(parts) > 1 {
 		mod = parseMod(seq)
+	}
+	if code == 27 && len(parts) > 2 { // xterm's modifyOtherKeys: "27;mods;code"
+		ev, ok := keyFromCode(atoi(parts[2]))
+		if !ok {
+			return nil
+		}
+		ev.Mod = mod
+		return ev
 	}
 	var k event.Key
 	switch code {
@@ -409,12 +637,12 @@ func parseTildeKey(seq []byte) event.Event {
 	case 24:
 		k = event.KeyF12
 	default:
-		return event.KeyEvent{Key: event.KeyEscape, Mod: mod}
+		return nil // a key leak has no name for
 	}
-	return event.KeyEvent{Key: k, Mod: mod}
+	return event.KeyEvent{Key: k, Mod: mod, Action: parseAction(seq)}
 }
 
-func parseSGRMouse(seq []byte, release bool) event.Event {
+func (p *Parser) parseSGRMouse(seq []byte, release bool) event.Event {
 	if len(seq) == 0 || seq[0] != '<' {
 		return nil
 	}
@@ -467,6 +695,7 @@ func parseSGRMouse(seq []byte, release bool) event.Event {
 
 	return event.MouseEvent{
 		X: x, Y: y,
+		Pixels: p.pixels.Load(),
 		Button: button,
 		Action: action,
 		Mod:    mod,

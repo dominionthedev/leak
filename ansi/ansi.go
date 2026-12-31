@@ -183,6 +183,17 @@ func MouseTracking(enable bool) string {
 	return CSI('?', 1000, 'l') + CSI('?', 1002, 'l') + CSI('?', 1006, 'l')
 }
 
+// MousePixels makes an SGR-reporting terminal send mouse positions in
+// pixels instead of cells (mode 1016). The reports look the same either
+// way. Turning it off can leave no extended reporting at all, so
+// MouseTracking(true) has to follow if tracking should go on.
+func MousePixels(enable bool) string {
+	if enable {
+		return CSI('?', 1016, 'h')
+	}
+	return CSI('?', 1016, 'l')
+}
+
 func BracketedPaste(enable bool) string {
 	if enable {
 		return CSI('?', 2004, 'h')
@@ -256,8 +267,11 @@ func BgTrueColor(r, g, b int) string {
 func QueryCursorPosition() string   { return CSI(6, 'n') } // DSR → ESC [ row ; col R
 func QueryDeviceAttributes() string { return CSI('c') }    // DA
 func QuerySecondaryDA() string      { return CSI('>', 'c') }
-func QueryFgColor() string          { return OSC(10, "?") }
-func QueryBgColor() string          { return OSC(11, "?") }
+
+// QueryMode asks about a DEC private mode (DECRQM).
+func QueryMode(mode int) string { return CSI('?', mode, "$p") }
+func QueryFgColor() string      { return OSC(10, "?") }
+func QueryBgColor() string      { return OSC(11, "?") }
 
 // --- helpers ---
 

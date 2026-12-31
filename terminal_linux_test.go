@@ -207,3 +207,61 @@ func TestCloseStopsConsumingInput(t *testing.T) {
 		t.Fatal("input typed after Close was swallowed")
 	}
 }
+
+func TestQueryMode(t *testing.T) {
+	const da = "\x1b[?62c"
+	for _, tt := range []struct {
+		name, reply string
+		want        event.ModeState
+	}{
+		{"supported", "\x1b[?2026;2$y" + da, event.ModeReset},
+		{"not supported", "\x1b[?2026;0$y" + da, event.ModeUnknown},
+		{"question ignored", da, event.ModeUnknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			term, master, _ := openPTY(t)
+			if err := term.MakeRaw(); err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				readFor(t, master, "\x1b[c")
+				master.Write([]byte("a" + tt.reply))
+			}()
+			got, err := term.QueryMode(2026)
+			if err != nil || got != tt.want {
+				t.Fatalf("got %v, %v; want %v", got, err, tt.want)
+			}
+			if ev, _, _ := term.TryReadEvent(); ev != (event.KeyEvent{Key: event.KeyRune, Rune: 'a'}) {
+				t.Fatalf("typing during the query: %#v", ev)
+			}
+			if ev, ok, _ := term.TryReadEvent(); ok {
+				t.Fatalf("left over: %#v", ev)
+			}
+		})
+	}
+}
+
+func TestMousePixelsAreMarked(t *testing.T) {
+	term, master, _ := openPTY(t)
+	if err := term.MakeRaw(); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		do     func() error
+		pixels bool
+	}{{term.EnableMouse, false}, {term.EnableMousePixels, true}, {term.DisableMousePixels, false}} {
+		if err := step.do(); err != nil {
+			t.Fatal(err)
+		}
+		master.Write([]byte("\x1b[<0;5;6M"))
+		ev, err := term.ReadEvent()
+		if me, ok := ev.(event.MouseEvent); err != nil || !ok || me.Pixels != step.pixels {
+			t.Fatalf("got %#v, %v; want Pixels = %v", ev, err, step.pixels)
+		}
+	}
+	// Turning pixels off must leave SGR cell reporting on.
+	out := readFor(t, master, "\x1b[?1016l\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+	if !bytes.Contains(out, []byte("\x1b[?1016h")) {
+		t.Errorf("wrote %q", out)
+	}
+}

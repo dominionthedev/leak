@@ -44,6 +44,7 @@ type Terminal struct {
 	closed    bool
 	altScreen bool
 	mouse     bool
+	pixels    bool
 	paste     bool
 	focus     bool
 
@@ -120,6 +121,7 @@ func (t *Terminal) Close() error {
 
 	// best-effort leave modes we may have enabled, before the terminal
 	// goes back to echoing the reports they produce
+	t.writeLocked(ansi.MousePixels(false))
 	t.writeLocked(ansi.MouseTracking(false))
 	t.writeLocked(ansi.BracketedPaste(false))
 	t.writeLocked(ansi.FocusReporting(false))
@@ -509,10 +511,10 @@ func (t *Terminal) TryReadEvent() (event.Event, bool, error) {
 	}
 }
 
-// query sends q and waits for the event that match accepts. Anything else
-// that arrives meanwhile (typing, a resize) is set aside for ReadEvent to
+// query sends q and waits for the event match says it is done with. Events
+// that aren't match's own (typing, a resize) are set aside for ReadEvent to
 // return afterwards.
-func (t *Terminal) query(q string, match func(event.Event) bool) (event.Event, error) {
+func (t *Terminal) query(q string, match func(event.Event) (mine, done bool)) (event.Event, error) {
 	if _, err := t.WriteString(q); err != nil {
 		return nil, err
 	}
@@ -523,19 +525,22 @@ func (t *Terminal) query(q string, match func(event.Event) bool) (event.Event, e
 		if err != nil {
 			return nil, err
 		}
-		if match(ev) {
+		mine, done := match(ev)
+		if done {
 			return ev, nil
 		}
-		t.queued = append(t.queued, ev)
+		if !mine {
+			t.queued = append(t.queued, ev)
+		}
 	}
 }
 
 // QueryCursor asks the terminal for the current cursor position
 // and waits for the reply, or returns ErrQueryTimeout.
 func (t *Terminal) QueryCursor() (row, col int, err error) {
-	ev, err := t.query(ansi.QueryCursorPosition(), func(ev event.Event) bool {
+	ev, err := t.query(ansi.QueryCursorPosition(), func(ev event.Event) (mine, done bool) {
 		_, ok := ev.(event.CursorPositionEvent)
-		return ok
+		return ok, ok
 	})
 	if err != nil {
 		return 0, 0, err
@@ -557,15 +562,36 @@ func (t *Terminal) QueryBackgroundColor() (r, g, b uint16, err error) {
 }
 
 func (t *Terminal) queryColor(query string, which int) (r, g, b uint16, err error) {
-	ev, err := t.query(query, func(ev event.Event) bool {
+	ev, err := t.query(query, func(ev event.Event) (mine, done bool) {
 		ce, ok := ev.(event.ColorEvent)
-		return ok && ce.Which == which
+		ok = ok && ce.Which == which
+		return ok, ok
 	})
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	ce := ev.(event.ColorEvent)
 	return ce.R, ce.G, ce.B, nil
+}
+
+// QueryMode asks whether the terminal knows a DEC private mode, such as
+// 2026 for synchronized output, and what state it is in.
+//
+// The question is followed by a device attributes query, which nearly
+// every terminal answers, so one that ignores mode queries is reported as
+// ModeUnknown right away instead of after a timeout.
+func (t *Terminal) QueryMode(mode int) (event.ModeState, error) {
+	state := event.ModeUnknown
+	_, err := t.query(ansi.QueryMode(mode)+ansi.QueryDeviceAttributes(), func(ev event.Event) (mine, done bool) {
+		if mr, ok := ev.(event.ModeReportEvent); ok && mr.Private && mr.Mode == mode {
+			state = mr.State
+			return true, false
+		}
+		da, ok := ev.(event.DeviceAttributesEvent)
+		ok = ok && !da.Secondary
+		return ok, ok
+	})
+	return state, err
 }
 
 // --- 4. mode management ---
@@ -623,6 +649,43 @@ func (t *Terminal) DisableMouse() error {
 		return err
 	}
 	t.mouse = false
+	return nil
+}
+
+// EnableMousePixels makes mouse events carry pixel positions, marked by
+// MouseEvent.Pixels. It needs mouse tracking on as well. A terminal
+// without the mode (1016) ignores it and keeps reporting cells, which the
+// reports don't show, so check with QueryMode first.
+func (t *Terminal) EnableMousePixels() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pixels {
+		return nil
+	}
+	if _, err := t.writeLocked(ansi.MousePixels(true)); err != nil {
+		return err
+	}
+	t.pixels = true
+	t.parser.SetMousePixels(true)
+	return nil
+}
+
+// DisableMousePixels goes back to reporting mouse positions in cells.
+func (t *Terminal) DisableMousePixels() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.pixels {
+		return nil
+	}
+	seq := ansi.MousePixels(false)
+	if t.mouse {
+		seq += ansi.MouseTracking(true)
+	}
+	if _, err := t.writeLocked(seq); err != nil {
+		return err
+	}
+	t.pixels = false
+	t.parser.SetMousePixels(false)
 	return nil
 }
 

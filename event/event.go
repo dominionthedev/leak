@@ -50,11 +50,22 @@ const (
 	ModMeta // Super / Win / Cmd
 )
 
+// KeyAction is what happened to a key. Terminals only report anything but
+// KeyPress when asked to, through the kitty keyboard protocol.
+type KeyAction int
+
+const (
+	KeyPress KeyAction = iota
+	KeyRepeat
+	KeyRelease
+)
+
 // KeyEvent is produced for keyboard input.
 type KeyEvent struct {
-	Key  Key
-	Rune rune
-	Mod  Modifier
+	Key    Key
+	Rune   rune
+	Mod    Modifier
+	Action KeyAction
 }
 
 func (KeyEvent) event() {}
@@ -85,9 +96,11 @@ const (
 	MouseMotion
 )
 
-// MouseEvent is produced when mouse tracking is enabled.
+// MouseEvent is produced when mouse tracking is enabled. X and Y start at
+// 1 and count columns and rows, or pixels if Pixels is set.
 type MouseEvent struct {
 	X, Y   int
+	Pixels bool
 	Button MouseButton
 	Action MouseAction
 	Mod    Modifier
@@ -98,6 +111,9 @@ func (MouseEvent) event() {}
 // PasteEvent is produced under bracketed paste mode.
 type PasteEvent struct {
 	Text string
+	// Truncated reports that the paste was longer than parser.MaxPaste
+	// and Text is only its beginning.
+	Truncated bool
 }
 
 func (PasteEvent) event() {}
@@ -150,3 +166,42 @@ type ColorEvent struct {
 }
 
 func (ColorEvent) event() {}
+
+// ModeState is a terminal's answer about one mode.
+type ModeState int
+
+const (
+	ModeUnknown ModeState = iota // the terminal doesn't have this mode
+	ModeSet
+	ModeReset
+	ModePermanentlySet
+	ModePermanentlyReset
+)
+
+// ModeReportEvent is the reply to a mode query (DECRQM). Private reports
+// whether it is about a DEC private mode, the kind written with a '?'.
+type ModeReportEvent struct {
+	Mode    int
+	Private bool
+	State   ModeState
+}
+
+func (ModeReportEvent) event() {}
+
+// DCSEvent is a device control string sent by the terminal, such as an
+// XTGETTCAP or XTVERSION reply. Data is everything between the introducer
+// and the terminator.
+type DCSEvent struct {
+	Data string
+}
+
+func (DCSEvent) event() {}
+
+// APCEvent is an application program command sent by the terminal, such as
+// a kitty graphics reply. Data is everything between the introducer and
+// the terminator.
+type APCEvent struct {
+	Data string
+}
+
+func (APCEvent) event() {}
