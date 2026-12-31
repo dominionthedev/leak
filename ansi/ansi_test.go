@@ -111,3 +111,11 @@ func TestOSCPassesThroughOrdinaryText(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+// U+0080-U+009F are the C1 controls: U+009C ends an OSC and U+009B starts
+// a CSI on terminals that honor them in UTF-8 mode.
+func TestOSCSanitizesC1Controls(t *testing.T) {
+	if got, want := SetTitle("a\u009c\u009b31mb\u00e9"), "\x1b]0;a31mb\u00e9\x07"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

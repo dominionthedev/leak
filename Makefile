@@ -1,4 +1,4 @@
-.PHONY: build demo tidy test fmt check
+.PHONY: build demo tidy test fmt check check-rust
 
 build:
 	go build ./...
@@ -17,3 +17,6 @@ fmt:
 
 check:
 	./scripts/check.sh
+
+check-rust:
+	./scripts/check-rust.sh

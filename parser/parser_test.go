@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/dominionthedev/leak/event"
@@ -307,5 +309,100 @@ func TestAtoiOverflowGuard(t *testing.T) {
 	n := atoi(huge)
 	if n < 0 {
 		t.Fatalf("atoi overflowed to negative: %d", n)
+	}
+}
+
+// drain feeds s and returns every event it completes.
+func drain(p *Parser, s string) []event.Event {
+	p.Feed([]byte(s))
+	var out []event.Event
+	for ev := p.Next(); ev != nil; ev = p.Next() {
+		out = append(out, ev)
+	}
+	return out
+}
+
+// A prefix that could be a keypress or the start of a sequence stays
+// buffered until Flush settles it, and must not swallow what follows.
+func TestFlushResolvesAmbiguousEscape(t *testing.T) {
+	alt := func(r rune) event.Event {
+		return event.KeyEvent{Key: event.KeyRune, Rune: r, Mod: event.ModAlt}
+	}
+	for in, want := range map[string]event.Event{
+		"\x1b":  event.KeyEvent{Key: event.KeyEscape},
+		"\x1b[": alt('['),
+		"\x1bO": alt('O'),
+		"\x1b]": alt(']'),
+	} {
+		p := New()
+		if got := drain(p, in); got != nil {
+			t.Fatalf("%q: got %#v before Flush", in, got)
+		}
+		if !p.Pending() {
+			t.Fatalf("%q: Pending = false", in)
+		}
+		if got := p.Flush(); got != want {
+			t.Fatalf("%q: Flush = %#v, want %#v", in, got, want)
+		}
+		if got := drain(p, "x"); len(got) != 1 || got[0] != (event.KeyEvent{Key: event.KeyRune, Rune: 'x'}) {
+			t.Fatalf("%q: key after Flush = %#v", in, got)
+		}
+	}
+}
+
+func TestFlushLeavesUnambiguousInputAlone(t *testing.T) {
+	for _, in := range []string{"", "\x1b[1;", "\x1b]11;rgb:", "\x1b[200~text\x1b"} {
+		p := New()
+		drain(p, in)
+		if p.Pending() || p.Flush() != nil {
+			t.Fatalf("%q: treated as an ambiguous keypress", in)
+		}
+	}
+}
+
+func TestOversizedSequencesAreDiscarded(t *testing.T) {
+	x := []event.Event{event.KeyEvent{Key: event.KeyRune, Rune: 'x'}}
+	for name, seq := range map[string][2]string{
+		"CSI":      {"\x1b[", "A"},
+		"OSC, BEL": {"\x1b]", "\x07"},
+		"OSC, ST":  {"\x1b]", "\x1b\\"},
+		"DCS":      {"\x1bP", "\x1b\\"},
+		"APC":      {"\x1b_", "\x1b\\"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := New()
+			if got := drain(p, seq[0]); got != nil {
+				t.Fatalf("got %#v", got)
+			}
+			for i := 0; i < 100; i++ {
+				if got := drain(p, strings.Repeat("1", 1024)); got != nil {
+					t.Fatalf("got %#v", got)
+				}
+				if len(p.buf) > MaxString+1024 {
+					t.Fatalf("%d bytes buffered", len(p.buf))
+				}
+			}
+			if got := drain(p, seq[1]+"x"); !reflect.DeepEqual(got, x) {
+				t.Fatalf("after the end: got %#v", got)
+			}
+		})
+	}
+}
+
+func TestOversizedPasteIsTruncated(t *testing.T) {
+	p := New()
+	drain(p, "\x1b[200~")
+	for i := 0; i <= MaxPaste; i += 1 << 20 {
+		drain(p, strings.Repeat("a", 1<<20))
+	}
+	got := drain(p, "\x1b[201~\x1b[200~b\x1b[201~")
+	if len(got) != 2 {
+		t.Fatalf("got %d events", len(got))
+	}
+	if e := got[0].(event.PasteEvent); !e.Truncated || len(e.Text) != MaxPaste {
+		t.Errorf("truncated = %v, %d bytes", e.Truncated, len(e.Text))
+	}
+	if e := got[1].(event.PasteEvent); e.Truncated || e.Text != "b" {
+		t.Errorf("next paste = %#v", e)
 	}
 }

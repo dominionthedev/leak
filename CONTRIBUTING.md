@@ -15,6 +15,11 @@ Runs `go build`, `go vet`, a `gofmt -l` check, and `go test -race` for
 every package. All four have to pass clean — this is exactly what CI
 runs, so if `make check` is green locally, CI will be too.
 
+For changes under `rust/`, `make check-rust` does the same.
+
+The Go and Rust versions must agree on bytes and events. A change to either
+starts with a case in `testdata/`, and lands in both.
+
 ## Commit messages
 
 Conventional commits, kept short: `type(scope): what changed` — e.g.

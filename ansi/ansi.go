@@ -78,9 +78,9 @@ func writeCSIParam(b *strings.Builder, p any) {
 }
 
 // OSC builds an Operating System Command: ESC ] cmd ; args BEL/ST
-// OSC builds an Operating System Command: ESC ] cmd ; args BEL/ST
 //
-// Every arg is sanitized to strip control bytes (0x00-0x1F, 0x7F) first.
+// Every arg is sanitized to strip control characters first: C0
+// (0x00-0x1F), DEL, and C1 (U+0080-U+009F).
 // Without that, a title string containing a raw ESC or BEL — plausible if
 // it's ever built from external/untrusted text — can terminate the OSC
 // sequence early and get its remaining bytes interpreted by the terminal
@@ -100,7 +100,7 @@ func OSC(cmd int, args ...string) string {
 
 func sanitizeOSCArg(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
 			return -1
 		}
 		return r
@@ -183,6 +183,17 @@ func MouseTracking(enable bool) string {
 	return CSI('?', 1000, 'l') + CSI('?', 1002, 'l') + CSI('?', 1006, 'l')
 }
 
+// MousePixels makes an SGR-reporting terminal send mouse positions in
+// pixels instead of cells (mode 1016). The reports look the same either
+// way. Turning it off can leave no extended reporting at all, so
+// MouseTracking(true) has to follow if tracking should go on.
+func MousePixels(enable bool) string {
+	if enable {
+		return CSI('?', 1016, 'h')
+	}
+	return CSI('?', 1016, 'l')
+}
+
 func BracketedPaste(enable bool) string {
 	if enable {
 		return CSI('?', 2004, 'h')
@@ -256,8 +267,11 @@ func BgTrueColor(r, g, b int) string {
 func QueryCursorPosition() string   { return CSI(6, 'n') } // DSR → ESC [ row ; col R
 func QueryDeviceAttributes() string { return CSI('c') }    // DA
 func QuerySecondaryDA() string      { return CSI('>', 'c') }
-func QueryFgColor() string          { return OSC(10, "?") }
-func QueryBgColor() string          { return OSC(11, "?") }
+
+// QueryMode asks about a DEC private mode (DECRQM).
+func QueryMode(mode int) string { return CSI('?', mode, "$p") }
+func QueryFgColor() string      { return OSC(10, "?") }
+func QueryBgColor() string      { return OSC(11, "?") }
 
 // --- helpers ---
 
