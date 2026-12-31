@@ -3,10 +3,10 @@
 **leak** is a library for interacting with and controlling the terminal: raw
 mode, escape sequences, and input as typed events.
 
-The package is `leak-term` and the library is `leak`:
+The package is `leak-rs` and the library is `leak`:
 
 ```bash
-cargo add leak-term
+cargo add leak-rs
 ```
 
 ```rust,no_run

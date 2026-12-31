@@ -23,7 +23,7 @@ first tagged release ships.
 - Size limits on sequences and pastes (`parser.MaxCSI`, `MaxString`,
   `MaxPaste`). An unterminated sequence used to be buffered and rescanned
   forever. `PasteEvent.Truncated` marks a paste that was cut.
-- A Rust version, in `rust/` (package `leak-term`, library `leak`), and
+- A Rust version, in `rust/` (package `leak-rs`, library `leak`), and
   `testdata/`, the cases both versions have to pass.
 - `ButtonWheelLeft`, `ButtonWheelRight`, `ButtonBack`, `ButtonForward`.
 
