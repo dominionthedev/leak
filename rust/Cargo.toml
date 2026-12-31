@@ -1,0 +1,28 @@
+[package]
+name = "leak-term"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Talk to and control the terminal: raw mode, escape sequences, and typed input events"
+license = "MIT"
+repository = "https://github.com/dominionthedev/leak"
+readme = "README.md"
+keywords = ["terminal", "tty", "ansi", "tui", "termios"]
+categories = ["command-line-interface"]
+# The tests read ../testdata, which isn't part of the package.
+include = ["src/**", "examples/**", "README.md", "LICENSE"]
+
+[lib]
+name = "leak"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["event", "termios"] }
+signal-hook = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs", "pty"] }
+signal-hook = { version = "0.4", default-features = false }

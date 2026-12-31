@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/dominionthedev/leak/actions/workflows/ci.yml/badge.svg)](https://github.com/dominionthedev/leak/actions/workflows/ci.yml)
 
-**leak** is a Go library for interacting with and controlling the terminal.
+**leak** is a library for interacting with and controlling the terminal, in
+Go and in [Rust](./rust). The two are native versions of the same thing and
+run the same [test cases](./testdata). This page is about the Go one.
 
 ## What it does
 
@@ -69,7 +71,9 @@ leak/
 ├── termios/        // raw mode, restore, size, /dev/tty
 ├── ansi/           // sequence builders (CSI, OSC, modes…)
 ├── parser/         // bytes → Event
-└── event/          // Key, Mouse, Paste, Focus, CursorPosition…
+├── event/          // Key, Mouse, Paste, Focus, CursorPosition…
+├── testdata/       // cases both versions have to pass
+└── rust/           // the Rust version
 ```
 
 ## Contributing
