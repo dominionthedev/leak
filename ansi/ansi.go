@@ -78,9 +78,9 @@ func writeCSIParam(b *strings.Builder, p any) {
 }
 
 // OSC builds an Operating System Command: ESC ] cmd ; args BEL/ST
-// OSC builds an Operating System Command: ESC ] cmd ; args BEL/ST
 //
-// Every arg is sanitized to strip control bytes (0x00-0x1F, 0x7F) first.
+// Every arg is sanitized to strip control characters first: C0
+// (0x00-0x1F), DEL, and C1 (U+0080-U+009F).
 // Without that, a title string containing a raw ESC or BEL — plausible if
 // it's ever built from external/untrusted text — can terminate the OSC
 // sequence early and get its remaining bytes interpreted by the terminal
@@ -100,7 +100,7 @@ func OSC(cmd int, args ...string) string {
 
 func sanitizeOSCArg(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
 			return -1
 		}
 		return r
