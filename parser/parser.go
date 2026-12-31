@@ -57,43 +57,77 @@ func (p *Parser) Next() event.Event {
 			continue
 		}
 
-		// Control characters with dedicated named keys.
-		switch p.buf[0] {
-		case 0x08, 0x7f: // BS / DEL
-			p.buf = p.buf[1:]
-			return event.KeyEvent{Key: event.KeyBackspace}
-		case 0x09:
-			p.buf = p.buf[1:]
-			return event.KeyEvent{Key: event.KeyTab}
-		case 0x0a, 0x0d: // LF / CR
-			p.buf = p.buf[1:]
-			return event.KeyEvent{Key: event.KeyEnter}
+		ev, n := parseKey(p.buf)
+		if n == 0 {
+			return nil // incomplete UTF-8
 		}
-
-		// Every other C0 control byte (0x00-0x1f) is Ctrl+<letter> —
-		// represented the same way as any other modified key, the base
-		// rune with ModCtrl set, instead of a special zero-value case
-		// per key. This used to special-case only Ctrl-C and Ctrl-D as
-		// Rune:0, which made them indistinguishable from each other and
-		// inconsistent with every other Ctrl+letter combo.
-		if c := p.buf[0]; c <= 0x1f {
-			p.buf = p.buf[1:]
-			return event.KeyEvent{Key: event.KeyRune, Rune: ctrlRune(c), Mod: event.ModCtrl}
+		p.buf = p.buf[n:]
+		if ev != nil {
+			return ev
 		}
-
-		// UTF-8 rune
-		r, size := utf8.DecodeRune(p.buf)
-		if r == utf8.RuneError && size == 1 {
-			if !utf8.FullRune(p.buf) {
-				return nil
-			}
-			p.buf = p.buf[1:]
-			continue
-		}
-		p.buf = p.buf[size:]
-		return event.KeyEvent{Key: event.KeyRune, Rune: r}
 	}
 	return nil
+}
+
+// parseKey decodes the single unescaped key at the start of b. n is the
+// number of bytes consumed, 0 if b holds only part of a UTF-8 rune; ev is
+// nil if the bytes consumed were invalid.
+func parseKey(b []byte) (ev event.Event, n int) {
+	// Control characters with dedicated named keys.
+	switch b[0] {
+	case 0x08, 0x7f: // BS / DEL
+		return event.KeyEvent{Key: event.KeyBackspace}, 1
+	case 0x09:
+		return event.KeyEvent{Key: event.KeyTab}, 1
+	case 0x0a, 0x0d: // LF / CR
+		return event.KeyEvent{Key: event.KeyEnter}, 1
+	}
+
+	// Every other C0 control byte (0x00-0x1f) is Ctrl+<letter> —
+	// represented the same way as any other modified key, the base
+	// rune with ModCtrl set, instead of a special zero-value case
+	// per key. This used to special-case only Ctrl-C and Ctrl-D as
+	// Rune:0, which made them indistinguishable from each other and
+	// inconsistent with every other Ctrl+letter combo.
+	if c := b[0]; c <= 0x1f {
+		return event.KeyEvent{Key: event.KeyRune, Rune: ctrlRune(c), Mod: event.ModCtrl}, 1
+	}
+
+	if !utf8.FullRune(b) {
+		return nil, 0
+	}
+	r, size := utf8.DecodeRune(b)
+	if r == utf8.RuneError && size == 1 {
+		return nil, 1
+	}
+	return event.KeyEvent{Key: event.KeyRune, Rune: r}, size
+}
+
+// Pending reports whether the buffered input is a prefix that could be
+// either a keypress or the start of a longer sequence: a lone ESC is the
+// Escape key or the first byte of anything, and ESC followed by '[', 'O'
+// or ']' is Alt+that key or a CSI, SS3 or OSC introducer. The bytes alone
+// can't settle it, only the passage of time can, so the caller decides
+// how long to wait for more input before calling Flush.
+func (p *Parser) Pending() bool {
+	if p.paste || len(p.buf) == 0 || len(p.buf) > 2 || p.buf[0] != 0x1b {
+		return false
+	}
+	return len(p.buf) == 1 || p.buf[1] == '[' || p.buf[1] == 'O' || p.buf[1] == ']'
+}
+
+// Flush resolves a Pending prefix as the keypress it would be if nothing
+// follows it. It returns nil, and changes nothing, if Pending is false.
+func (p *Parser) Flush() event.Event {
+	if !p.Pending() {
+		return nil
+	}
+	ev := event.KeyEvent{Key: event.KeyEscape}
+	if len(p.buf) == 2 {
+		ev = event.KeyEvent{Key: event.KeyRune, Rune: rune(p.buf[1]), Mod: event.ModAlt}
+	}
+	p.buf = p.buf[:0]
+	return ev
 }
 
 // consumePaste scans for CSI 201 ~ while accumulating text.
@@ -154,17 +188,31 @@ func (p *Parser) parseESC() (event.Event, int) {
 			return event.KeyEvent{Key: event.KeyHome}, 3
 		case 'F':
 			return event.KeyEvent{Key: event.KeyEnd}, 3
+		case 'P':
+			return event.KeyEvent{Key: event.KeyF1}, 3
+		case 'Q':
+			return event.KeyEvent{Key: event.KeyF2}, 3
+		case 'R':
+			return event.KeyEvent{Key: event.KeyF3}, 3
+		case 'S':
+			return event.KeyEvent{Key: event.KeyF4}, 3
 		}
 		return nil, 3 // consume unknown
 	case ']': // OSC – ignore most replies
 		return p.parseOSC()
+	case 0x1b:
+		// The second ESC may start a sequence of its own, so the first
+		// can only have been the Escape key.
+		return event.KeyEvent{Key: event.KeyEscape}, 1
 	default:
 		// plain ESC + key → Alt+key
-		if len(p.buf) >= 2 {
-			r, size := utf8.DecodeRune(p.buf[1:])
-			if r != utf8.RuneError {
-				return event.KeyEvent{Key: event.KeyRune, Rune: r, Mod: event.ModAlt}, 1 + size
-			}
+		ev, n := parseKey(p.buf[1:])
+		if n == 0 {
+			return nil, 0
+		}
+		if k, ok := ev.(event.KeyEvent); ok {
+			k.Mod |= event.ModAlt
+			return k, 1 + n
 		}
 		return event.KeyEvent{Key: event.KeyEscape}, 1
 	}
@@ -174,6 +222,9 @@ func (p *Parser) parseCSI() (event.Event, int) {
 	i := 2
 	for i < len(p.buf) {
 		b := p.buf[i]
+		if b == 0x1b {
+			return nil, i // aborted by the start of another sequence
+		}
 		if b >= 0x40 && b <= 0x7e { // final byte
 			seq := p.buf[2:i]
 			final := b
@@ -192,6 +243,14 @@ func (p *Parser) parseCSI() (event.Event, int) {
 				return event.KeyEvent{Key: event.KeyHome, Mod: parseMod(seq)}, n
 			case 'F':
 				return event.KeyEvent{Key: event.KeyEnd, Mod: parseMod(seq)}, n
+			case 'P':
+				return event.KeyEvent{Key: event.KeyF1, Mod: parseMod(seq)}, n
+			case 'Q':
+				return event.KeyEvent{Key: event.KeyF2, Mod: parseMod(seq)}, n
+			case 'S':
+				return event.KeyEvent{Key: event.KeyF4, Mod: parseMod(seq)}, n
+			case 'Z': // back-tab
+				return event.KeyEvent{Key: event.KeyTab, Mod: parseMod(seq) | event.ModShift}, n
 			case '~':
 				code := atoi(bytes.Split(seq, []byte{';'})[0])
 				switch code {
@@ -204,7 +263,7 @@ func (p *Parser) parseCSI() (event.Event, int) {
 				default:
 					return parseTildeKey(seq), n
 				}
-			case 'R': // cursor position report
+			case 'R': // cursor position report (modified F3 is indistinguishable)
 				row, col := parseTwoNums(seq)
 				return event.CursorPositionEvent{Row: row, Col: col}, n
 			case 'c': // DA reply
@@ -384,23 +443,21 @@ func parseSGRMouse(seq []byte, release bool) event.Event {
 	b := btn & 3
 	switch {
 	case btn&64 != 0:
-		if b == 0 {
-			button = event.ButtonWheelUp
-		} else {
-			button = event.ButtonWheelDown
-		}
+		button = event.ButtonWheelUp + event.MouseButton(b)
 		action = event.MousePress
 	default:
-		switch b {
-		case 0:
-			button = event.ButtonLeft
-		case 1:
-			button = event.ButtonMiddle
-		case 2:
-			button = event.ButtonRight
+		switch {
+		case btn&128 != 0: // extra buttons 8-11; only back and forward are named
+			if b < 2 {
+				button = event.ButtonBack + event.MouseButton(b)
+			}
+		case b < 3:
+			button = event.ButtonLeft + event.MouseButton(b)
 		}
 		if release {
 			action = event.MouseRelease
+		} else if btn&32 != 0 && b == 3 {
+			action = event.MouseMotion
 		} else if btn&32 != 0 {
 			action = event.MouseDrag
 		} else {

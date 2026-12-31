@@ -69,6 +69,10 @@ const (
 	ButtonRight
 	ButtonWheelUp
 	ButtonWheelDown
+	ButtonWheelLeft
+	ButtonWheelRight
+	ButtonBack
+	ButtonForward
 )
 
 // MouseAction is the kind of mouse action.

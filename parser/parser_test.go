@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/dominionthedev/leak/event"
@@ -307,5 +308,106 @@ func TestAtoiOverflowGuard(t *testing.T) {
 	n := atoi(huge)
 	if n < 0 {
 		t.Fatalf("atoi overflowed to negative: %d", n)
+	}
+}
+
+// drain feeds s and returns every event it completes.
+func drain(p *Parser, s string) []event.Event {
+	p.Feed([]byte(s))
+	var out []event.Event
+	for ev := p.Next(); ev != nil; ev = p.Next() {
+		out = append(out, ev)
+	}
+	return out
+}
+
+func TestInputSequences(t *testing.T) {
+	key := func(k event.Key, m event.Modifier) event.Event { return event.KeyEvent{Key: k, Mod: m} }
+	r := func(r rune, m event.Modifier) event.Event {
+		return event.KeyEvent{Key: event.KeyRune, Rune: r, Mod: m}
+	}
+	mouse := func(b event.MouseButton, a event.MouseAction) event.Event {
+		return event.MouseEvent{X: 5, Y: 6, Button: b, Action: a}
+	}
+	tests := []struct {
+		name, in string
+		want     []event.Event
+	}{
+		{"SS3 F1", "\x1bOP", []event.Event{key(event.KeyF1, 0)}},
+		{"SS3 F2", "\x1bOQ", []event.Event{key(event.KeyF2, 0)}},
+		{"SS3 F3", "\x1bOR", []event.Event{key(event.KeyF3, 0)}},
+		{"SS3 F4", "\x1bOS", []event.Event{key(event.KeyF4, 0)}},
+		{"ctrl-F1", "\x1b[1;5P", []event.Event{key(event.KeyF1, event.ModCtrl)}},
+		{"shift-F2", "\x1b[1;2Q", []event.Event{key(event.KeyF2, event.ModShift)}},
+		{"alt-F4", "\x1b[1;3S", []event.Event{key(event.KeyF4, event.ModAlt)}},
+		{"shift-tab", "\x1b[Z", []event.Event{key(event.KeyTab, event.ModShift)}},
+		{"alt-backspace", "\x1b\x7f", []event.Event{key(event.KeyBackspace, event.ModAlt)}},
+		{"alt-enter", "\x1b\r", []event.Event{key(event.KeyEnter, event.ModAlt)}},
+		{"ctrl-alt-a", "\x1b\x01", []event.Event{r('a', event.ModCtrl|event.ModAlt)}},
+		{"alt-e-acute", "\x1b\u00e9", []event.Event{r('\u00e9', event.ModAlt)}},
+		{"escape then arrow", "\x1b\x1b[A", []event.Event{key(event.KeyEscape, 0), key(event.KeyUp, 0)}},
+		{"CSI aborted by ESC", "\x1b[1\x1b[A", []event.Event{key(event.KeyUp, 0)}},
+		{"wheel left", "\x1b[<66;5;6M", []event.Event{mouse(event.ButtonWheelLeft, event.MousePress)}},
+		{"wheel right", "\x1b[<67;5;6M", []event.Event{mouse(event.ButtonWheelRight, event.MousePress)}},
+		{"motion, no button", "\x1b[<35;5;6M", []event.Event{mouse(event.ButtonNone, event.MouseMotion)}},
+		{"left drag", "\x1b[<32;5;6M", []event.Event{mouse(event.ButtonLeft, event.MouseDrag)}},
+		{"back button", "\x1b[<128;5;6M", []event.Event{mouse(event.ButtonBack, event.MousePress)}},
+		{"forward button", "\x1b[<129;5;6m", []event.Event{mouse(event.ButtonForward, event.MouseRelease)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := drain(New(), tt.in); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAltRuneSplitAcrossReads(t *testing.T) {
+	p := New()
+	if got := drain(p, "\x1b\xc3"); got != nil {
+		t.Fatalf("incomplete rune produced %#v", got)
+	}
+	want := []event.Event{event.KeyEvent{Key: event.KeyRune, Rune: '\u00e9', Mod: event.ModAlt}}
+	if got := drain(p, "\xa9"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+// A prefix that could be a keypress or the start of a sequence stays
+// buffered until Flush settles it, and must not swallow what follows.
+func TestFlushResolvesAmbiguousEscape(t *testing.T) {
+	alt := func(r rune) event.Event {
+		return event.KeyEvent{Key: event.KeyRune, Rune: r, Mod: event.ModAlt}
+	}
+	for in, want := range map[string]event.Event{
+		"\x1b":  event.KeyEvent{Key: event.KeyEscape},
+		"\x1b[": alt('['),
+		"\x1bO": alt('O'),
+		"\x1b]": alt(']'),
+	} {
+		p := New()
+		if got := drain(p, in); got != nil {
+			t.Fatalf("%q: got %#v before Flush", in, got)
+		}
+		if !p.Pending() {
+			t.Fatalf("%q: Pending = false", in)
+		}
+		if got := p.Flush(); got != want {
+			t.Fatalf("%q: Flush = %#v, want %#v", in, got, want)
+		}
+		if got := drain(p, "x"); len(got) != 1 || got[0] != (event.KeyEvent{Key: event.KeyRune, Rune: 'x'}) {
+			t.Fatalf("%q: key after Flush = %#v", in, got)
+		}
+	}
+}
+
+func TestFlushLeavesUnambiguousInputAlone(t *testing.T) {
+	for _, in := range []string{"", "\x1b[1;", "\x1b]11;rgb:", "\x1b[200~text\x1b"} {
+		p := New()
+		drain(p, in)
+		if p.Pending() || p.Flush() != nil {
+			t.Fatalf("%q: treated as an ambiguous keypress", in)
+		}
 	}
 }
